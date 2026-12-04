@@ -55,8 +55,9 @@ C     swdk    :: on output: short wave (radiation) fractional decay
 C     !LOCAL VARIABLES:
 C     === Local variables ===
 C     max number of different water types
-      INTEGER nwtype, secchi
+      INTEGER nwtype
       PARAMETER(nwtype=5)
+      _RL secchi
       _RL facz
       _RL eta,zA,BetaSol
       INTEGER i
@@ -70,7 +71,10 @@ C     max number of different water types
       CALL  cal_GetMonthsRec(
      O     fac, first, changed, count0, count1,
      I     myTime, myIter, myThid )
-           secchi=secchiDepths(count1)
+C     Monthly values are centred mid-month; fac is the weight of count0
+C     (same convention as pkg/exf), so interpolate linearly in time.
+      secchi = fac*secchiDepths(count0)
+     &       + (1. _d 0 - fac)*secchiDepths(count1)
 #else /* ALLOW_CAL undef */
       secchi=4.5 _d 0
 #endif /* ALLOW_CAL */

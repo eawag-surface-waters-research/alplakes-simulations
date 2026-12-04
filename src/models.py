@@ -558,7 +558,7 @@ class MitGCM(object):
         if self.profile:
             self.log.info("Using profile {} for initial conditions".format(self.profile), indent=1)
             df = pd.read_csv(os.path.join(self.simulation_dir, "profiles", self.profile))
-            z_grid = np.cumsum(self.grid.dz)
+            z_grid = np.cumsum(self.grid.dz) - self.grid.dz / 2  # cell centres
             f = interp1d(df['depth'].values, df['temperature'].values,
                          kind='linear', fill_value='extrapolate')
             profile = np.round(f(z_grid), 3)
@@ -631,15 +631,14 @@ class MitGCM(object):
                     bathy = np.fromfile(fid, dtype='>f8')
 
                 bathy = np.reshape(bathy, (Ny, Nx))
-                core_number = np.zeros(bathy.shape)
-                mean_bathy = np.zeros(bathy.shape)
-                for i in range(nPx):
-                    for j in range(nPy):
-                        core_number[j * int(sNy): (j + 1) * int(sNy), i * int(sNx): (i + 1) * int(sNx)] = int(
-                            1 + i + j * int(nPx))
-                        mean_bathy[j * int(sNy): (j + 1) * int(sNy), i * int(sNx): (i + 1) * int(sNx)] = np.mean(
-                            bathy[j * int(sNy): (j + 1) * int(sNy), i * int(sNx): (i + 1) * int(sNx)])
-                land_cores = sorted(set(core_number[mean_bathy >= 2]))
+                # Blank only tiles without a single wet (bathy < 0) cell. A mean-based test
+                # wrongly blanks shoreline tiles when land cells carry positive heights.
+                land_cores = []
+                for j in range(nPy):
+                    for i in range(nPx):
+                        tile = bathy[j * sNy: (j + 1) * sNy, i * sNx: (i + 1) * sNx]
+                        if not np.any(tile < 0):
+                            land_cores.append(1 + i + j * nPx)
 
                 nPx = (nPx * nPy) - len(land_cores)
                 nPy = 1
