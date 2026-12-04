@@ -189,8 +189,11 @@ def process_output_mitgcm(folder, skip, origin=datetime(2008, 6, 1), nodata=-999
                 uvel = (uvel[..., :-1] + uvel[..., 1:]) / 2  # Get cell center
                 vvel = (vvel[..., :-1, :] + vvel[..., 1:, :]) / 2 # Get cell center
                 if "rotation" in grid.parameters:
-                    print("    Rotating u,v by {}°".format(-grid.parameters["rotation"]))
-                    theta_rad = np.deg2rad(-grid.parameters["rotation"])
+                    # Model velocities are along the grid axes; the grid x-axis points
+                    # `rotation` degrees anticlockwise from east, so rotate by +rotation
+                    # to get eastward/northward components.
+                    print("    Rotating u,v by {}°".format(grid.parameters["rotation"]))
+                    theta_rad = np.deg2rad(grid.parameters["rotation"])
                     u = uvel * np.cos(theta_rad) - vvel * np.sin(theta_rad)
                     v = uvel * np.sin(theta_rad) + vvel * np.cos(theta_rad)
                 else:

@@ -725,8 +725,21 @@ class MitGCM(object):
                 weather.write_binary(os.path.join(binary_folder, f'{output_name}.bin'), data, endian_type=endian_type)
                 return data
 
-            process_variable('U', 'u10')
-            process_variable('V', 'v10')
+            self.log.info('Interpolating U and V to grid...', indent=2)
+            u10 = weather.weather_files_to_grid(weather_folder, 'U', self.params["start"], self.params["end"], self.grid, 1, False)
+            v10 = weather.weather_files_to_grid(weather_folder, 'V', self.params["start"], self.params["end"], self.grid, 1, False)
+            rotation = float(self.grid.parameters.get("rotation", 0))
+            if rotation:
+                # On a Cartesian grid without EXF interpolation MITgcm reads uwind/vwind as
+                # components along the model x/y axes. The grid x-axis points `rotation`
+                # degrees anticlockwise from east, so rotate the geographic (east, north)
+                # wind by -rotation into the grid frame.
+                self.log.info('Rotating wind into grid frame ({}°).'.format(-rotation), indent=2)
+                theta = np.deg2rad(rotation)
+                u10, v10 = u10 * np.cos(theta) + v10 * np.sin(theta), -u10 * np.sin(theta) + v10 * np.cos(theta)
+            weather.write_binary(os.path.join(binary_folder, 'u10.bin'), u10, endian_type=endian_type)
+            weather.write_binary(os.path.join(binary_folder, 'v10.bin'), v10, endian_type=endian_type)
+
             process_variable('GLOB', 'swdown', zero_nan_slice=True)
 
             atemp = process_variable('T_2M', 'atemp')
