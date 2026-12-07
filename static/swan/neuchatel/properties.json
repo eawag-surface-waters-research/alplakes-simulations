@@ -3,7 +3,7 @@
     "source": "mitgcm/neuchatel",
     "system": "CH1903",
     "buffer": 0.02,
-    "resolution": 200
+    "resolution": 500
   },
   "spectral": {
     "msc": 24,
