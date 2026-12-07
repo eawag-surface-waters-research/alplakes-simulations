@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 import river
 import secchi
 import weather
-from functions import logger, ch1903_to_latlng, download_file, upload_file, utm_to_latlng, get_mitgcm_grid, modify_arguments, calculate_specific_humidity, compute_longwave_radiation, overwrite_defaults, SWANGrid, read_delft3d_grd, read_delft3d_dep, delft3d_mesh_mask
+from functions import logger, ch1903_to_latlng, latlng_to_ch1903, download_file, upload_file, utm_to_latlng, get_mitgcm_grid, modify_arguments, calculate_specific_humidity, compute_longwave_radiation, overwrite_defaults, SWANGrid, read_delft3d_grd, read_delft3d_dep, delft3d_mesh_mask
 
 
 class Delft3D(object):
@@ -1038,26 +1038,51 @@ class SWAN(object):
         self.grid = g
 
     def _load_grid_from_mitgcm(self, source_dir, grid_props):
+        # MITgcm grids may be rotated and use a local frame, so rather than reuse
+        # them directly SWAN runs on a north-aligned regular CH1903 grid covering
+        # the MITgcm domain. Wind and output directions then need no rotation.
         mitgcm_grid = get_mitgcm_grid(os.path.join(source_dir, "grid"))
         params = mitgcm_grid.parameters
-        res = float(params["resolution"])
+        Nx_src, Ny_src = int(params["Nx"]), int(params["Ny"])
+        src_res = float(params["resolution"])
+
+        raw = np.fromfile(os.path.join(source_dir, "binary_data", "bathy.bin"), dtype=">f8")
+        bathy_src = raw.reshape((Ny_src, Nx_src))
+        X_src, Y_src = latlng_to_ch1903(mitgcm_grid.lat_grid, mitgcm_grid.lon_grid)
+        self._grid_source_data = {"X": X_src, "Y": Y_src, "bathy": bathy_src, "resolution": src_res}
+
+        resolution = float(grid_props.get("resolution", src_res))
+        wet = bathy_src < 0
+        # SWAN grid point k sits at x0 + k*resolution: points are aligned to
+        # multiples of the resolution with one land row/column of padding.
+        x0 = float(np.floor(X_src[wet].min() / resolution) * resolution) - resolution
+        y0 = float(np.floor(Y_src[wet].min() / resolution) * resolution) - resolution
+        x1 = float(np.ceil(X_src[wet].max() / resolution) * resolution) + resolution
+        y1 = float(np.ceil(Y_src[wet].max() / resolution) * resolution) + resolution
+        Nx = int(round((x1 - x0) / resolution)) + 1
+        Ny = int(round((y1 - y0) / resolution)) + 1
+        x_points = x0 + resolution * np.arange(Nx)
+        y_points = y0 + resolution * np.arange(Ny)
+        xx, yy = np.meshgrid(x_points, y_points)
+        lat_grid, lon_grid = ch1903_to_latlng(xx, yy)
+        self.log.info("Regular grid: {}x{} points at {}m resolution (from {}m MITgcm grid)".format(
+            Nx, Ny, int(resolution), int(src_res)), indent=2)
 
         g = SWANGrid()
         g.grid_type = "regular"
-        g.Nx = int(params["Nx"])
-        g.Ny = int(params["Ny"])
-        g.dx = res
-        g.dy = res
-        g.rotation = float(params.get("rotation", 0.0))
-        g.system = grid_props.get("system", "UTM")
-        g.lat_grid = mitgcm_grid.lat_grid
-        g.lon_grid = mitgcm_grid.lon_grid
-        g.x = mitgcm_grid.x
-        g.y = mitgcm_grid.y
-        g.x0 = float(mitgcm_grid.x.min()) - res / 2.0
-        g.y0 = float(mitgcm_grid.y.min()) - res / 2.0
-        g.parameters = mitgcm_grid.parameters
-        self.log.info("Grid dimensions: {}x{} cells, {}m resolution".format(g.Nx, g.Ny, res), indent=2)
+        g.x0 = x0
+        g.y0 = y0
+        g.dx = resolution
+        g.dy = resolution
+        g.Nx = Nx
+        g.Ny = Ny
+        g.rotation = 0.0
+        g.system = "CH1903"
+        g.lat_grid = lat_grid
+        g.lon_grid = lon_grid
+        g.x = x_points
+        g.y = y_points
+        g.parameters = {"buffer": grid_props.get("buffer", 0.02)}
         self.grid = g
 
 
@@ -1095,11 +1120,30 @@ class SWAN(object):
                 self.log.info("Interpolated bathymetry onto {}x{} regular grid ({} lake cells)".format(
                     self.grid.Ny, self.grid.Nx, int(inside.sum())), indent=1)
             elif source_type == "mitgcm":
-                bathy_bin = os.path.join(source_dir, "grid", "bathy.bin")
-                self.log.info("Reading bathymetry from bathy.bin", indent=1)
-                raw = np.fromfile(bathy_bin, dtype=">f8")
-                bathy_raw = raw.reshape((self.grid.Ny, self.grid.Nx))
-                bathy_swan = np.where(bathy_raw >= 0, 0.0, -bathy_raw)
+                from scipy.interpolate import griddata
+                from scipy.spatial import cKDTree
+                X = self._grid_source_data["X"]
+                Y = self._grid_source_data["Y"]
+                bathy = self._grid_source_data["bathy"]
+                src_res = self._grid_source_data["resolution"]
+                self.log.info("Interpolating MITgcm bathymetry (bathy.bin) onto regular grid", indent=1)
+                # MITgcm stores depth as negative elevation; land/outside is >= 0.
+                points = np.column_stack([X.ravel(), Y.ravel()])
+                wet = (bathy < 0).ravel()
+                depth = -bathy.ravel()
+                xx, yy = np.meshgrid(self.grid.x, self.grid.y)
+                targets = np.column_stack([xx.ravel(), yy.ravel()])
+                # Land/water mask from the nearest MITgcm cell (land beyond the
+                # MITgcm domain); depths interpolated from wet cells only so the
+                # shoreline is not pulled towards zero by land cells.
+                distance, nearest = cKDTree(points).query(targets)
+                inside = (wet[nearest] & (distance <= src_res)).reshape(xx.shape)
+                depth_interp = griddata(points[wet], depth[wet], (xx, yy), method='linear')
+                depth_near = griddata(points[wet], depth[wet], (xx, yy), method='nearest')
+                depth_grid = np.where(np.isnan(depth_interp), depth_near, depth_interp)
+                bathy_swan = np.where(inside, depth_grid, -999.0)
+                self.log.info("Interpolated bathymetry onto {}x{} regular grid ({} lake cells)".format(
+                    self.grid.Ny, self.grid.Nx, int(inside.sum())), indent=1)
             else:
                 raise ValueError("Unknown source type for bathymetry: {}".format(source_type))
 
